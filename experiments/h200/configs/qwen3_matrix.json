@@ -1,0 +1,28 @@
+{
+  "description": "Qwen3 end-to-end benchmark configuration matrix (18 configurations, 49 default passes).",
+  "default_repeats": {
+    "prefill": 2,
+    "train": 3,
+    "decode": 4
+  },
+  "configurations": [
+    {"model": "Qwen3-235B-A22B", "task": "prefill", "ep": 8, "batch": 4, "seq_len": 4096},
+    {"model": "Qwen3-235B-A22B", "task": "prefill", "ep": 8, "batch": 8, "seq_len": 4096},
+    {"model": "Qwen3-235B-A22B", "task": "decode", "ep": 8, "batch": 32, "seq_len": 128},
+    {"model": "Qwen3-235B-A22B", "task": "prefill", "ep": 4, "batch": 4, "seq_len": 4096},
+    {"model": "Qwen3-235B-A22B", "task": "prefill", "ep": 4, "batch": 8, "seq_len": 4096},
+    {"model": "Qwen3-235B-A22B", "task": "decode", "ep": 4, "batch": 32, "seq_len": 128},
+    {"model": "Qwen3-30B-A3B", "task": "prefill", "ep": 8, "batch": 16, "seq_len": 4096},
+    {"model": "Qwen3-30B-A3B", "task": "prefill", "ep": 8, "batch": 32, "seq_len": 4096},
+    {"model": "Qwen3-30B-A3B", "task": "prefill", "ep": 4, "batch": 16, "seq_len": 4096},
+    {"model": "Qwen3-30B-A3B", "task": "prefill", "ep": 4, "batch": 32, "seq_len": 4096},
+    {"model": "Qwen3-30B-A3B", "task": "prefill", "ep": 2, "batch": 16, "seq_len": 4096},
+    {"model": "Qwen3-30B-A3B", "task": "prefill", "ep": 2, "batch": 32, "seq_len": 4096},
+    {"model": "Qwen3-30B-A3B", "task": "train", "ep": 8, "batch": 1, "seq_len": 2048},
+    {"model": "Qwen3-30B-A3B", "task": "decode", "ep": 8, "batch": 32, "seq_len": 128},
+    {"model": "Qwen3-30B-A3B", "task": "train", "ep": 4, "batch": 1, "seq_len": 2048},
+    {"model": "Qwen3-30B-A3B", "task": "decode", "ep": 4, "batch": 32, "seq_len": 128},
+    {"model": "Qwen3-30B-A3B", "task": "train", "ep": 2, "batch": 1, "seq_len": 2048},
+    {"model": "Qwen3-30B-A3B", "task": "decode", "ep": 2, "batch": 32, "seq_len": 128}
+  ]
+}

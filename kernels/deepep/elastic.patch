@@ -1,0 +1,507 @@
+diff --git a/csrc/elastic/buffer.hpp b/csrc/elastic/buffer.hpp
+index 0700646..b63c9bd 100644
+--- a/csrc/elastic/buffer.hpp
++++ b/csrc/elastic/buffer.hpp
+@@ -696,7 +696,9 @@ public:
+                int, int,
+                std::vector<int>,
+                torch::Tensor, torch::Tensor, torch::Tensor,
+-               torch::Tensor, torch::Tensor,
++               torch::Tensor,
++               std::optional<torch::Tensor>,   // recv_gather_idx
++               torch::Tensor,
+                std::optional<torch::Tensor>, std::optional<torch::Tensor>,
+                std::optional<EventHandle>>
+     dispatch(const torch::Tensor& x,
+@@ -722,13 +724,27 @@ public:
+              const bool& async_with_compute_stream,
+              const bool& allocate_on_comm_stream,
+              const bool& do_handle_copy, const bool& do_cpu_sync,
+-             const bool& do_expand, const bool& do_zero_padding,
++             const bool& do_expand, const bool& layout_only, const bool& do_zero_padding,
+              const bool& use_tma_aligned_col_major_sf) const {
+         // Check SM count
+         EP_HOST_ASSERT(num_sms > 0);
+ 
+         // Zero padding only makes sense with expand mode
+         EP_HOST_ASSERT(not do_zero_padding or do_expand);
++        // Layout-only: assign the expanded slots but store the tokens
++        // deduplicated. A consumer that gathers gets the group layout without
++        // the expanded copy.
++        //
++        // `do_expand and layout_only` together are the third combination, and
++        // they used to assert: store the tokens *expanded* and hand back
++        // `recv_gather_idx` as well. The expanded copy then costs what it costs
++        // the baseline -- extra TMA stores out of a staging buffer the epilogue
++        // already holds -- and a consumer that wants to reduce onto the
++        // deduplicated rows (Hexa's D side) gets the index it needs without a
++        // separate `gather_rows` pass over HBM. `layout_only` alone is
++        // unchanged, and so is `do_expand` alone, so no existing caller moves.
++        const bool expand_layout = do_expand or layout_only;
++        const bool expand_data = do_expand;
+ 
+         // Cached mode must have responding handles
+         const bool cached_mode = cached_num_recv_tokens.has_value();
+@@ -1072,7 +1088,7 @@ public:
+ 
+         // Allocate received tensors
+         // `recv_src_metadata` includes source token indices and buffer slot indices
+-        const auto num_allocated_tokens = do_expand ? num_expanded_tokens : num_recv_tokens;
++        const auto num_allocated_tokens = expand_data ? num_expanded_tokens : num_recv_tokens;
+         auto recv_x = torch::empty({num_allocated_tokens, hidden}, x.options());
+         auto recv_sf = std::optional<torch::Tensor>();
+         auto recv_topk_idx = std::optional<torch::Tensor>();
+@@ -1099,20 +1115,39 @@ public:
+                                            sf->options());
+             recv_sf_ptr = recv_sf->data_ptr();
+         }
+-        if (not do_expand) {
+-            recv_topk_idx = torch::empty({num_allocated_tokens, num_topk}, topk_idx.options());
++        if (not expand_data) {
++            recv_topk_idx = torch::empty({num_recv_tokens, num_topk}, topk_idx.options());
+             recv_topk_idx_ptr = recv_topk_idx->data_ptr<topk_idx_t>();
+         }
+         if (topk_weights.has_value()) {
+-            recv_topk_weights = do_expand ?
+-                torch::empty({num_allocated_tokens}, topk_weights->options()) :
+-                torch::empty({num_allocated_tokens, num_topk}, topk_weights->options());
++            // Zeroed, not `empty`: in layout-only mode nothing writes the
++            // alignment gaps, and a gathering consumer multiplies by this.
++            recv_topk_weights = expand_layout ?
++                (layout_only ? torch::zeros({num_expanded_tokens}, topk_weights->options())
++                             : torch::empty({num_expanded_tokens}, topk_weights->options())) :
++                torch::empty({num_recv_tokens, num_topk}, topk_weights->options());
+             recv_topk_weights_ptr = recv_topk_weights->data_ptr<float>();
+         }
+ 
++        // In layout-only mode, hand back the inverse slot assignment as well.
++        // The epilogue writes it in the same pass that writes the forward one;
++        // all that is needed here is the -1 that alignment gaps keep, and
++        // `0xff` bytes are exactly int32 -1, so this is a memset rather than a
++        // kernel launch.
++        std::optional<torch::Tensor> recv_gather_idx = std::nullopt;
++        int* recv_gather_idx_ptr = nullptr;
++        if (layout_only and not cached_mode) {   // also true for `do_expand and layout_only`
++            recv_gather_idx = torch::empty({num_expanded_tokens},
++                                           recv_src_metadata.options());
++            recv_gather_idx_ptr = recv_gather_idx->data_ptr<int>();
++            CUDA_RUNTIME_CHECK(cudaMemsetAsync(recv_gather_idx_ptr, 0xff,
++                                       num_expanded_tokens * sizeof(int),
++                                       comm_stream));
++        }
++
+         // Process prefix sum, in expanding mode, it is also atomic counters
+         if (not cached_mode) {
+-            if (do_expand) {
++            if (expand_layout) {
+                 // Slice the exclusive part and do atomic additions into inclusive
+                 psum_num_recv_tokens_per_expert = psum_num_recv_tokens_per_expert.slice(0, 0, num_local_experts);
+             } else {
+@@ -1130,6 +1165,7 @@ public:
+                                       recv_x.data_ptr(), recv_sf_ptr,
+                                       recv_topk_idx_ptr, recv_topk_weights_ptr,
+                                       recv_src_metadata.data_ptr<int>(),
++                                      recv_gather_idx_ptr,
+                                       channel_linked_list_ptr,
+                                       num_unaligned_recv_tokens_per_expert_ptr,
+                                       num_recv_tokens, num_max_tokens_per_rank,
+@@ -1141,7 +1177,7 @@ public:
+                                       jit::device_runtime->get_num_sms(),
+                                       jit::device_runtime->get_num_smem_bytes(),
+                                       num_channels,
+-                                      do_expand, cached_mode,
++                                      do_expand, layout_only, cached_mode,
+                                       do_zero_padding,
+                                       comm_stream);
+ 
+@@ -1170,6 +1206,7 @@ public:
+                 psum_num_recv_tokens_per_expert,
+                 num_unaligned_recv_tokens_per_expert,
+                 recv_src_metadata,
++                recv_gather_idx,
+                 dst_buffer_slot_idx,
+                 token_metadata_at_forward,
+                 channel_linked_list,
+diff --git a/csrc/kernels/elastic/dispatch.hpp b/csrc/kernels/elastic/dispatch.hpp
+index 3b624c6..f674b0e 100644
+--- a/csrc/kernels/elastic/dispatch.hpp
++++ b/csrc/kernels/elastic/dispatch.hpp
+@@ -233,7 +233,7 @@ class DispatchCopyEpilogueRuntime final : public jit::LaunchRuntime<DispatchCopy
+ public:
+     struct Args {
+         // Templated arguments
+-        bool do_expand, cached_mode, do_zero_padding;
++        bool do_expand, layout_only, cached_mode, do_zero_padding;
+         int num_channels;
+         int num_warps;
+         int num_scaleout_ranks, num_scaleup_ranks;
+@@ -248,6 +248,7 @@ public:
+         void* recv_x; void* recv_sf;
+         topk_idx_t* recv_topk_idx; float* recv_topk_weights;
+         int* recv_src_metadata;
++        int* recv_gather_idx;
+         int* channel_linked_list;
+         int* num_unaligned_recv_tokens_per_expert;
+         int num_recv_tokens;
+@@ -264,10 +265,10 @@ public:
+ using namespace deep_ep::elastic;
+ 
+ static void __instantiate_kernel() {{
+-    auto ptr = reinterpret_cast<void*>(&dispatch_copy_epilogue_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
++    auto ptr = reinterpret_cast<void*>(&dispatch_copy_epilogue_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+ }}
+ )",
+-                           args.do_expand, args.cached_mode, args.do_zero_padding,
++                           args.do_expand, args.layout_only, args.cached_mode, args.do_zero_padding,
+                            args.launch_args.grid_dim.first, args.num_channels, args.num_warps,
+                            args.num_scaleout_ranks, args.num_scaleup_ranks,
+                            args.num_hidden_bytes, args.num_sf_packs,
+@@ -282,6 +283,7 @@ static void __instantiate_kernel() {{
+                                                  args.psum_num_recv_tokens_per_expert,
+                                                  args.recv_x, args.recv_sf, args.recv_topk_idx, args.recv_topk_weights,
+                                                  args.recv_src_metadata,
++                                                 args.recv_gather_idx,
+                                                  args.channel_linked_list,
+                                                  args.num_unaligned_recv_tokens_per_expert,
+                                                  args.num_recv_tokens,
+@@ -296,6 +298,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
+                                           void* recv_x, void* recv_sf,
+                                           topk_idx_t* recv_topk_idx, float* recv_topk_weights,
+                                           int* recv_src_metadata,
++                                          int* recv_gather_idx,
+                                           int* channel_linked_list,
+                                           int* num_unaligned_recv_tokens_per_expert,
+                                           const int& num_recv_tokens, const int& num_max_tokens_per_rank,
+@@ -306,7 +309,8 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
+                                           const int& num_scaleout_ranks, const int& num_scaleup_ranks,
+                                           const int& num_sms, const int& num_smem_bytes,
+                                           const int& num_channels,
+-                                          const bool& do_expand, const bool& cached_mode,
++                                          const bool& do_expand, const bool& layout_only,
++                                          const bool& cached_mode,
+                                           const bool& do_zero_padding,
+                                           const at::cuda::CUDAStream& stream) {
+     // Maximize shared memory utilization
+@@ -316,7 +320,8 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
+ 
+     // Generate, build and launch
+     const DispatchCopyEpilogueRuntime::Args args = {
+-        .do_expand = do_expand, .cached_mode = cached_mode, .do_zero_padding = do_zero_padding,
++        .do_expand = do_expand, .layout_only = layout_only,
++        .cached_mode = cached_mode, .do_zero_padding = do_zero_padding,
+         .num_channels = num_channels, .num_warps = num_warps,
+         .num_scaleout_ranks = num_scaleout_ranks, .num_scaleup_ranks = num_scaleup_ranks,
+         .num_hidden_bytes = num_hidden_bytes, .num_sf_packs = num_sf_packs,
+@@ -328,6 +333,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
+         .recv_x = recv_x, .recv_sf = recv_sf,
+         .recv_topk_idx = recv_topk_idx, .recv_topk_weights = recv_topk_weights,
+         .recv_src_metadata = recv_src_metadata,
++        .recv_gather_idx = recv_gather_idx,
+         .channel_linked_list = channel_linked_list,
+         .num_unaligned_recv_tokens_per_expert = num_unaligned_recv_tokens_per_expert,
+         .num_recv_tokens = num_recv_tokens,
+diff --git a/deep_ep/__init__.py b/deep_ep/__init__.py
+index 708a9ee..4d18148 100644
+--- a/deep_ep/__init__.py
++++ b/deep_ep/__init__.py
+@@ -95,3 +95,12 @@ from .utils.envs import get_physical_domain_size, get_logical_domain_size
+ from deep_ep._C import Config, topk_idx_t
+ 
+ __version__ = '2.1.0'
++
++# Routing-prior expert layout (Hexa-MoE design). Pure NumPy, no CUDA, so it is
++# imported lazily and stays optional.
++try:
++    from .moe_layout import (
++        collaboration, build_units, pack_groups, layout_for_layer, metrics,
++    )
++except ImportError:
++    pass
+diff --git a/deep_ep/buffers/elastic.py b/deep_ep/buffers/elastic.py
+index a2862c0..fd951a2 100644
+--- a/deep_ep/buffers/elastic.py
++++ b/deep_ep/buffers/elastic.py
+@@ -58,6 +58,7 @@ class EPHandle:
+ 
+     def __init__(self,
+                  do_expand: bool,
++                 layout_only: bool,
+                  num_experts: int, expert_alignment: int,
+                  num_max_tokens_per_rank: int,
+                  num_sms: int,
+@@ -69,6 +70,7 @@ class EPHandle:
+                  psum_num_recv_tokens_per_expert: torch.Tensor,
+                  num_unaligned_recv_tokens_per_expert: torch.Tensor,
+                  recv_src_metadata: torch.Tensor,
++                 recv_gather_idx: Optional[torch.Tensor],
+                  dst_buffer_slot_idx: torch.Tensor,
+                  token_metadata_at_forward: Optional[torch.Tensor],
+                  channel_linked_list: Optional[torch.Tensor]):
+@@ -76,6 +78,11 @@ class EPHandle:
+         assert topk_idx is not None
+ 
+         self.do_expand = do_expand
++        # Layout-only is neither of the two modes the sort was written for: the
++        # slot assignment is the expanding one, so `recv_topk_weights` and
++        # `recv_gather_idx` are indexed by expanded slot, while `recv_x` and the
++        # metadata rows stay deduplicated.
++        self.layout_only = layout_only
+         self.num_experts = num_experts
+         self.expert_alignment = expert_alignment
+         self.num_max_tokens_per_rank = num_max_tokens_per_rank
+@@ -86,6 +93,10 @@ class EPHandle:
+         self.num_unaligned_recv_tokens_per_expert = num_unaligned_recv_tokens_per_expert
+         self.num_recv_tokens_per_expert_list = num_recv_tokens_per_expert_list
+         self.recv_src_metadata = recv_src_metadata
++        # Inverse of the expanded-slot assignment, written by the dispatch
++        # epilogue itself in layout-only mode: expanded slot -> received row,
++        # -1 in the alignment gaps. `None` in every other mode.
++        self.recv_gather_idx = recv_gather_idx
+         self.dst_buffer_slot_idx = dst_buffer_slot_idx
+         self.token_metadata_at_forward = token_metadata_at_forward
+         self.channel_linked_list = channel_linked_list
+@@ -143,7 +154,24 @@ class EPHandle:
+                 tmp = tensor[orig_indices]
+                 tensor.copy_(tmp)
+ 
+-        if not self.do_expand:
++        if self.layout_only:
++            # Layout-only mode. The expanded slots are not reordered, so the
++            # per-slot arrays (`recv_topk_weights`, `recv_gather_idx`) keep their
++            # positions -- but `recv_gather_idx` *points at* deduplicated rows,
++            # which are being permuted, so its contents have to be remapped.
++            # Permuting it as if it were row-indexed, which the non-expand branch
++            # would do to `recv_topk_weights`, is a length mismatch.
++            permute(recv_x, orig_indices)
++            permute(recv_sf, orig_indices)
++            permute(recv_topk_idx, orig_indices)
++            if not is_cached_dispatch:
++                permute(self.recv_src_metadata, orig_indices)
++            if self.recv_gather_idx is not None:
++                to_indices = get_reverse_permutation(orig_indices)
++                valid = self.recv_gather_idx >= 0
++                self.recv_gather_idx[valid] = to_indices[
++                    self.recv_gather_idx[valid].long()].to(self.recv_gather_idx.dtype)
++        elif not self.do_expand:
+             # Non-expand mode
+             # If cached dispatch is enabled, the `dispatch` kernel stores values according to `dst_buffer_slot_idx`, and the `dispatch_copy_epilogue_impl` kernel writes the info of token i into the i-th slot
+             permute(recv_x, orig_indices)
+@@ -869,6 +897,7 @@ class ElasticBuffer:
+                  do_handle_copy: bool = True,
+                  do_cpu_sync: Optional[bool] = None,
+                  do_expand: bool = False,
++                 layout_only: bool = False,
+                  do_zero_padding: bool = False,
+                  use_tma_aligned_col_major_sf: bool = False) \
+             -> Tuple[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+@@ -910,6 +939,22 @@ class ElasticBuffer:
+             do_cpu_sync: whether to synchronize with CPU to get exact received token counts.
+                 `None` defaults to `True` unless `handle` is provided.
+             do_expand: whether to use the expanding layout (one slot per expert per token).
++            layout_only: assign the expanded slots but keep the tokens deduplicated. The group
++                layout comes back exactly as `do_expand=True` would leave it -- `handle.
++                psum_num_recv_tokens_per_expert` is the alignment-padded prefix sum, and
++                `handle.recv_src_metadata[i][2 + k]` is the expanded slot of received token `i`'s
++                `k`-th top-k choice (`-1` if that expert is on another rank) -- but `recv_x` holds
++                one row per received token instead of one per (token, expert) pair, and
++                `recv_topk_weights` is the 1-D per-slot form. A consumer that can read its rows
++                through an index (a gathering GEMM) then needs no expanded copy: at 512 experts
++                and 4096 tokens/rank that is 527 MiB and 0.16 ms of writes it never pays.
++
++                Combined with `do_expand` it means both: `recv_x` holds the expanded rows,
++                written by the dispatch epilogue out of the staging buffer it already holds,
++                *and* `handle.recv_gather_idx` comes back. That is for a consumer that wants
++                the expansion for free on the way in but still wants to reduce onto the
++                deduplicated rows on the way out -- the two are independent choices, and only
++                the second one buys a smaller `combine`.
+             do_zero_padding: whether to zero out the alignment padding slots in the expanded output.
+                 Only valid when `do_expand` is True. Ensures alignment gaps between experts are zeroed.
+             use_tma_aligned_col_major_sf: whether to use TMA-aligned column-major layout for scale factors.
+@@ -970,6 +1015,7 @@ class ElasticBuffer:
+          psum_num_recv_tokens_per_expert,
+          num_unaligned_recv_tokens_per_expert,
+          recv_src_metadata,
++         recv_gather_idx,
+          dst_buffer_slot_idx,
+          token_metadata_at_forward,
+          channel_linked_list,
+@@ -991,14 +1037,14 @@ class ElasticBuffer:
+                                         previous_event,
+                                         previous_event_before_epilogue,
+                                         async_with_compute_stream, allocate_on_comm_stream,
+-                                        do_handle_copy, do_cpu_sync, do_expand,
++                                        do_handle_copy, do_cpu_sync, do_expand, layout_only,
+                                         do_zero_padding,
+                                         use_tma_aligned_col_major_sf)
+ 
+         # Create handle
+         is_cached_dispatch = handle is not None
+         if not is_cached_dispatch:
+-            handle = EPHandle(do_expand,
++            handle = EPHandle(do_expand, layout_only,
+                               num_experts, expert_alignment,
+                               num_max_tokens_per_rank,
+                               num_sms,
+@@ -1009,6 +1055,7 @@ class ElasticBuffer:
+                               psum_num_recv_tokens_per_expert,
+                               num_unaligned_recv_tokens_per_expert,
+                               recv_src_metadata,
++                              recv_gather_idx,
+                               dst_buffer_slot_idx,
+                               token_metadata_at_forward,
+                               channel_linked_list)
+diff --git a/deep_ep/include/deep_ep/common/ptx.cuh b/deep_ep/include/deep_ep/common/ptx.cuh
+index 31cf86c..2ad1797 100644
+--- a/deep_ep/include/deep_ep/common/ptx.cuh
++++ b/deep_ep/include/deep_ep/common/ptx.cuh
+@@ -94,9 +94,13 @@ __forceinline__ __device__ void st_bulk(void* smem_ptr) {
+     EP_STATIC_ASSERT(kNumBytes % 8 == 0, "`st.bulk` requires size to be a multiple of 8");
+ #if defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)
+     if (elect_one_sync()) {
++        // NOTES: `st.bulk`'s size operand is a 64-bit integer; passing it in a
++        // 32-bit register makes ptxas reject the instruction with "Arguments
++        // mismatch". This path is `__CUDA_ARCH__ >= 1000` only, so Hopper takes
++        // the fallback loop below and never sees it.
+         asm volatile("st.bulk.weak.shared::cta [%0], %1, 0;\n" ::
+                      "r"(static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr))),
+-                     "r"(kNumBytes)
++                     "l"(static_cast<uint64_t>(kNumBytes))
+                      : "memory");
+     }
+ #else
+diff --git a/deep_ep/include/deep_ep/impls/dispatch_copy_epilogue.cuh b/deep_ep/include/deep_ep/impls/dispatch_copy_epilogue.cuh
+index 94c596b..933f513 100644
+--- a/deep_ep/include/deep_ep/impls/dispatch_copy_epilogue.cuh
++++ b/deep_ep/include/deep_ep/impls/dispatch_copy_epilogue.cuh
+@@ -8,7 +8,7 @@
+ 
+ namespace deep_ep::elastic {
+ 
+-template <bool kDoExpand, bool kCachedMode, bool kDoZeroPadding,
++template <bool kDoExpand, bool kLayoutOnly, bool kCachedMode, bool kDoZeroPadding,
+           // NOTES: this channel concept only applies for scale-out ranks
+           int kNumSMs, int kNumChannels, int kNumWarps,
+           int kNumScaleoutRanks, int kNumScaleupRanks,
+@@ -26,11 +26,22 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
+                             void* recv_x, sf_pack_t* recv_sf,
+                             topk_idx_t* recv_topk_idx, float* recv_topk_weights,
+                             int* recv_src_metadata,
++                            int* recv_gather_idx,
+                             int* channel_linked_list,
+                             int* num_unaligned_recv_tokens_per_expert,
+                             int num_recv_tokens,
+                             const int recv_sf_token_stride, const int recv_sf_hidden_stride,
+                             const int scaleout_rank_idx, const int scaleup_rank_idx) {
++    // Layout-only: assign the expanded slots exactly as expanding mode does, but
++    // store each token once. A consumer that gathers gets the group layout with
++    // no expanded copy.
++    constexpr bool kExpandLayout = kDoExpand or kLayoutOnly;
++    // `kDoExpand and kLayoutOnly` means expanded data *and* `recv_gather_idx`:
++    // the store loop below already issues one TMA store per expanded slot out
++    // of the staging buffer, and the index write further down is already
++    // guarded on `kExpandLayout`, so the combination costs nothing beyond the
++    // stores expanding mode pays anyway.
++    constexpr bool kExpandData = kDoExpand;
+     // Utils
+     const auto sm_idx = static_cast<int>(blockIdx.x), thread_idx = static_cast<int>(threadIdx.x);
+     const auto warp_idx = ptx::get_warp_idx(), lane_idx = ptx::get_lane_idx();
+@@ -105,21 +116,26 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
+         const auto master_src_topk_idx = ptx::get_master_lane_idx(ptx::gather(in_range));
+         dst_expert_idx = in_range ? dst_expert_idx - expert_start_idx : -1;
+         EP_DEVICE_ASSERT(ptx::deduplicate(dst_expert_idx, lane_idx) or dst_expert_idx == -1);
+-        if (not kDoExpand and lane_idx < kNumTopk)
++        if (not kExpandData and recv_topk_idx != nullptr and lane_idx < kNumTopk)
+             recv_topk_idx[i * kNumTopk + lane_idx] = static_cast<topk_idx_t>(dst_expert_idx);
+         __syncwarp();
+ 
+         // Calculate target indices in the tensor
++        //
++        // Layout-only mode assigns the expanded slots exactly as expanding mode
++        // does -- the atomic below is the assignment -- but stores the token
++        // once, in deduplicated form. A consumer that can gather (a GEMM reading
++        // rows through an index) then needs no expanded copy at all, while still
++        // getting the group layout it would have had. The assignment lands in
++        // `recv_src_metadata[i][2 + k]`, which is what such a gather inverts.
+         constexpr int kMetadataStride = 2 + kNumTopk;
+-        int dst_tensor_idx = -1;
+-        if (not kDoExpand and ptx::elect_one_sync()) {
+-            dst_tensor_idx = i;
+-        } else if (kDoExpand and kCachedMode and lane_idx < kNumTopk) {
+-            // Cached expand mode: read pre-computed dst_tensor_idx from metadata
+-            dst_tensor_idx = recv_src_metadata[i * kMetadataStride + 2 + lane_idx];
+-        } else if (kDoExpand and not kCachedMode and dst_expert_idx >= 0) {
+-            dst_tensor_idx = atomicAdd(psum_num_recv_tokens_per_expert + dst_expert_idx, 1);
++        int epd_slot = -1;
++        if (kExpandLayout and kCachedMode and lane_idx < kNumTopk) {
++            epd_slot = recv_src_metadata[i * kMetadataStride + 2 + lane_idx];
++        } else if (kExpandLayout and not kCachedMode and dst_expert_idx >= 0) {
++            epd_slot = atomicAdd(psum_num_recv_tokens_per_expert + dst_expert_idx, 1);
+         }
++        int dst_tensor_idx = kExpandData ? epd_slot : (ptx::elect_one_sync() ? i : -1);
+         __syncwarp();
+ 
+         // Wait for TMA arrival
+@@ -135,7 +151,7 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
+         }
+ 
+         // Issue TMA stores for data
+-        if (kDoExpand ? (dst_tensor_idx >= 0) : ptx::elect_one_sync()) {
++        if (dst_tensor_idx >= 0) {
+             ptx::tma_store_1d(math::advance_ptr(recv_x, static_cast<int64_t>(dst_tensor_idx) * kNumHiddenBytes),
+                               tma_buffer.get_hidden_ptr(), kNumHiddenBytes);
+             ptx::tma_store_commit();
+@@ -162,7 +178,7 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
+             const auto recv_sf_hidden_stride_i64 = static_cast<int64_t>(recv_sf_hidden_stride);
+ 
+             // Iterate through all valid indices and store into output buffer
+-            auto mask = kDoExpand ? ptx::gather(dst_tensor_idx >= 0) : 1;
++            auto mask = kExpandData ? ptx::gather(dst_tensor_idx >= 0) : 1;
+             while (mask) {
+                 const int valid_lane_idx = __ffs(mask) - 1;
+                 const auto gmem_dst = math::advance_ptr<sf_pack_t>(recv_sf,
+@@ -177,9 +193,11 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
+         }
+ 
+         // Store the top-k weights
+-        if (kDoExpand and recv_topk_weights != nullptr and dst_tensor_idx >= 0) {
+-            recv_topk_weights[dst_tensor_idx] = tma_buffer.get_topk_weights_ptr()[lane_idx];
+-        } else if (not kDoExpand and recv_topk_weights != nullptr and lane_idx < kNumTopk) {
++        if (kExpandLayout and recv_topk_weights != nullptr and epd_slot >= 0) {
++            // Indexed by the expanded slot, not by the storage row: in
++            // layout-only mode those differ.
++            recv_topk_weights[epd_slot] = tma_buffer.get_topk_weights_ptr()[lane_idx];
++        } else if (not kExpandLayout and recv_topk_weights != nullptr and lane_idx < kNumTopk) {
+             // For backward, weights are optional
+             recv_topk_weights[i * kNumTopk + lane_idx] = tma_buffer.get_topk_weights_ptr()[lane_idx];
+         }
+@@ -201,8 +219,19 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
+             __syncwarp();
+ 
+             // Write reduction source indices
+-            if (kDoExpand and lane_idx < kNumTopk)
+-                recv_src_metadata[i * kMetadataStride + 2 + lane_idx] = dst_tensor_idx;
++            if (kExpandLayout and lane_idx < kNumTopk) {
++                recv_src_metadata[i * kMetadataStride + 2 + lane_idx] = epd_slot;
++                // ...and the inverse of that assignment, which is what a
++                // gathering GEMM reads. It is written here because this is the
++                // only place both halves of it are already in registers.
++                // Building it afterwards costs a separate launch, and at decode
++                // the launch -- not the work -- is the whole cost: 32 us on the
++                // host for 3 us of GPU, which measured as the entire remaining
++                // gap to an expanding baseline. Alignment-gap slots are never
++                // visited and keep the -1 the buffer was memset to.
++                if (recv_gather_idx != nullptr and epd_slot >= 0)
++                    recv_gather_idx[epd_slot] = i;
++            }
+             __syncwarp();
+         }
+     }
+@@ -229,7 +258,7 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
+     }
+ 
+     // Zero padding: clear the alignment gaps between experts in the expanded output
+-    if constexpr (kDoZeroPadding and kDoExpand) {
++    if constexpr (kDoZeroPadding and kExpandData) {
+         // Wait for last TMA store from main loop to complete
+         ptx::tma_store_wait();
+         __syncwarp();
